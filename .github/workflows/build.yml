@@ -1,0 +1,108 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # iStoreOS 25.12.5 2026092410 for the Phicomm N1
+  ISTOREOS_COMMIT: 623083689686af8d24a930c8a974042a3c25c7ec
+  KVER: 6.12.94
+  KSHA256: e998a232b9418db3301cb58468e291a4f41d6ab8306029b30d991f56251dc8d2
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-gnu-
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  module:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libelf-dev libssl-dev dwarves
+
+      - name: Fetch iStoreOS kernel patches
+        run: |
+          git init -q "$RUNNER_TEMP/istoreos"
+          cd "$RUNNER_TEMP/istoreos"
+          git remote add origin https://github.com/istoreos/istoreos.git
+          git sparse-checkout set target/linux/generic target/linux/amlogic
+          git fetch -q --depth 1 --filter=blob:none origin "$ISTOREOS_COMMIT"
+          git checkout -q FETCH_HEAD
+
+      - name: Prepare kernel source
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
+          echo "$KSHA256  linux-$KVER.tar.xz" | sha256sum -c
+          tar xf "linux-$KVER.tar.xz"
+          cd "linux-$KVER"
+          T="$RUNNER_TEMP/istoreos/target/linux"
+          cp -a "$T/generic/files/." .
+          export LC_ALL=C
+          for d in generic/backport-6.12 generic/pending-6.12 generic/hack-6.12 amlogic/patches-6.12; do
+            for p in "$T/$d"/*.patch; do
+              patch -f -s -p1 -E < "$p" || { echo "::error::failed: $p"; exit 1; }
+            done
+          done
+
+      - name: Configure with the config taken from the N1
+        run: |
+          cd "$RUNNER_TEMP/linux-$KVER"
+          cp "$GITHUB_WORKSPACE/n1.config" .config
+          make CC=aarch64-linux-gnu-gcc-14 olddefconfig
+          norm() { grep -E '^(CONFIG_|# CONFIG_)' "$1" | sort; }
+          echo "Config differences (compiler-related ones are expected):"
+          diff <(norm "$GITHUB_WORKSPACE/n1.config") <(norm .config) || true
+          make CC=aarch64-linux-gnu-gcc-14 -j"$(nproc)" modules_prepare
+          test "$(cat include/config/kernel.release)" = "$KVER"
+
+      - name: Build module
+        run: |
+          cd "$RUNNER_TEMP/linux-$KVER"
+          make CC=aarch64-linux-gnu-gcc-14 M="$GITHUB_WORKSPACE/module" KBUILD_MODPOST_WARN=1 modules
+
+      - name: Compare struct layouts with the running N1 kernel
+        run: |
+          # Prints "member offset size"; drops attributes, which BTF does not keep.
+          layout() {
+            pahole -F "$1" -C "$2" "$3" |
+              sed -E 's/__attribute__\(\([^;]*\)\)//' |
+              sed -nE 's/^.*[ *(]([A-Za-z_0-9]+)[^;]*;[[:space:]]*\/\*[[:space:]]*([0-9]+(:[[:space:]]*[0-9]+)?)[[:space:]]+([0-9]+).*$/\1 \2 \4/p'
+          }
+          bad=0
+          for s in net_device net_device_ops sk_buff skb_shared_info device device_driver; do
+            layout btf "$s" n1.btf > "$RUNNER_TEMP/a" || true
+            layout dwarf "$s" module/n1_stmmac_fix.ko > "$RUNNER_TEMP/b" || true
+            if [ ! -s "$RUNNER_TEMP/a" ] || [ ! -s "$RUNNER_TEMP/b" ]; then
+              echo "::error::$s: layout could not be read"; bad=1
+            elif diff "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"; then
+              echo "$s: identical ($(wc -l < "$RUNNER_TEMP/a") members)"
+            else
+              echo "::error::$s: layout differs from the N1 kernel"; bad=1
+            fi
+          done
+          exit $bad
+
+      - name: Strip
+        run: |
+          aarch64-linux-gnu-strip --strip-debug module/n1_stmmac_fix.ko
+          modinfo module/n1_stmmac_fix.ko
+          sha256sum module/n1_stmmac_fix.ko
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n1_stmmac_fix
+          path: module/n1_stmmac_fix.ko
+          if-no-files-found: error
